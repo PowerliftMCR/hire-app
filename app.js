@@ -12,10 +12,14 @@ const UPLOAD_TIMEOUT=120000;
 // ---------- storage (IndexedDB key-value) ----------
 // Existing keys (unchanged): customers, items, hires, drivers. Also: lastDriver, draft-delivery, draft-collection, lastBackup,
 // uploadQueue (PDFs not yet confirmed saved in Drive) and uploadLog (last 30 confirmed Drive saves).
+// v16: Phone enquiry screens (enquiries store, DB version 2), saved enquiries list, share/copy, start a Delivery from an enquiry. App version shown in Settings.
 // v15: enqueue before any share/download; no auto-download on save; 120s upload timeout; pending list shows filename and lastError.
 // v13: leaveBase (completed leave-base checks, newest first), draft-leave-base, notifyQueue (leave-base messages to Dylan not yet confirmed).
 // v14: customers may include a booking object from the Master Sheet Bookings tab; customersSyncedAt is the last successful sync; customersPin is the 4-8 digit read PIN stored on this device.
-const DB=new Promise((res,rej)=>{const r=indexedDB.open('pdh',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+// v16: DB version 2 adds the 'enquiries' store (keyPath id). The upgrade only creates stores that are missing, so v1 data (kv) is untouched.
+const DB=new Promise((res,rej)=>{const r=indexedDB.open('pdh',2);
+ r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains('kv'))db.createObjectStore('kv');if(!db.objectStoreNames.contains('enquiries'))db.createObjectStore('enquiries',{keyPath:'id'})};
+ r.onsuccess=()=>{const db=r.result;db.onversionchange=()=>db.close();res(db)};r.onerror=()=>rej(r.error);r.onblocked=()=>{try{toast('Close other copies of the app to finish updating')}catch(_){}}});
 async function get(k,d){const db=await DB;return new Promise(r=>{const q=db.transaction('kv').objectStore('kv').get(k);q.onsuccess=()=>r(q.result===undefined||q.result===null?d:q.result);q.onerror=()=>r(d)})}
 async function put(k,v){const db=await DB;return new Promise((r,j)=>{const t=db.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=r;t.onerror=()=>j(t.error)})}
 async function del(k){const db=await DB;return new Promise((r,j)=>{const t=db.transaction('kv','readwrite');t.objectStore('kv').delete(k);t.oncomplete=r;t.onerror=()=>j(t.error)})}
@@ -192,6 +196,48 @@ function lbBody(rec,token){const c=rec.customer||{};return{token,id:rec.id,kind:
  meta:{driver:rec.driver||'',date:rec.date||'',time:rec.time||'',company:c.company||'',contact:c.name||'',contactInfo:rec.contactInfo||'',parking:rec.parking||'',
   powerwall2:!!rec.powerwall2,trackiOnSite:!!rec.trackiOnSite,items:[...(rec.items||[])],savedAt:rec.savedAt||''}}}
 // ---------- leave base (end pure) ----------
+// ---------- phone enquiries (pure: no DOM, tested by /workspace/hire-tests/enquiry.test.js) ----------
+// v16: enquiries taken on the phone. Stored only on this device in the IndexedDB 'enquiries' store (DB version 2). No network calls.
+const APP_VERSION='v16';
+const ENQ_STATUS=[['new','New'],['quoted','Quoted'],['booked','Booked'],['lost','Lost']];
+const ENQ_LEN=[['same','Same day'],['multi','Multi-day'],['unsure','Not sure']];
+const ENQ_YNM=[['yes','Yes'],['no','No'],['maybe','Maybe']];
+const ENQ_LIFT=[['Powerwall 3','Powerwall 3'],['Powerwall 2','Powerwall 2'],['Other','Other']];
+const ENQ_WINDOWS=['Before 8am','8am-10am','10am-12pm','12pm-2pm','2pm-4pm','4pm-6pm','Any time'];
+const ENQ_HEARD=['Google','Facebook','Instagram','Word of mouth','Installer recommendation','Tesla','Returning customer','Other'];
+const ENQ_ROLES=['Installer','Electrician','Homeowner','Site manager','Office / admin'];
+const enqLabel=(opts,v)=>{const o=opts.find(o=>o[0]===v);return o?o[1]:''};
+const enqStr=v=>String(v??'').trim();
+function enqValidate(r){return enqStr(r&&r.name)||enqStr(r&&r.phone)?[]:['Caller name or phone']}
+function enqTitle(r){const n=enqStr(r.name),c=enqStr(r.company);return n&&c?`${n} (${c})`:n||c||enqStr(r.phone)||'Enquiry'}
+function enqSort(list){return [...(list||[])].sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')))}
+function enqTel(p){return enqStr(p).replace(/[^\d+]/g,'')}
+function enqDates(r){const s=r.start?fmt(r.start):'',e=r.end&&r.end!==r.start?fmt(r.end):'';let t=s&&e?`${s} to ${e}`:s||(e?`to ${e}`:'');if(r.flexible)t=t?`${t} (flexible)`:'Flexible';return t}
+// Follow-up is due when a date is set, it is today or earlier, and the enquiry is still New or Quoted.
+function enqDue(r,todayStr){return!!(r.followUp&&r.followUp<=todayStr&&(r.status||'new')!=='booked'&&r.status!=='lost')}
+function enqSummaryText(r){const L=[],add=(k,v)=>{v=enqStr(v);if(v)L.push(`${k}: ${v}`)};
+ L.push(`Phone enquiry${r.callDate?' - '+fmt(r.callDate):''}${r.callTime?' '+r.callTime:''}`);
+ add('Status',enqLabel(ENQ_STATUS,r.status||'new'));
+ add('Caller',r.name);add('Phone',r.phone);add('Email',r.email);add('Company',r.company);add('Role',r.role);
+ add('Company address',r.companyAddr);add('Site address',r.siteAddr);
+ add('Hire dates',enqDates(r));add('Length',enqLabel(ENQ_LEN,r.length));add('Delivery window',r.delWindow);add('Collection window',r.colWindow);add('Item',r.item);
+ const lift=[r.lift,r.liftDetail].map(enqStr).filter(Boolean).join(' - ');if(lift)add('Lifting',(+r.liftQty>0?`${+r.liftQty} x `:'')+lift);
+ add('Access',r.access);add('Installer',[r.installerName,r.installerPhone].map(enqStr).filter(Boolean).join(', '));
+ add('Heard about us',r.heard);add('Wants Callum on site as electrician',enqLabel(ENQ_YNM,r.electrician));
+ add('Quote',enqStr(r.quote)?'£'+enqStr(r.quote).replace(/^£\s*/,''):'');add('Quote notes',r.quoteNotes);
+ add('Follow up by',r.followUp?fmt(r.followUp):'');add('Notes',r.notes);
+ return L.join('\n')}
+// A Delivery form draft (same shape the Delivery screen restores) prefilled from an enquiry.
+// Uses the saved customer when name + company match one; otherwise fills in a new customer.
+function enqDeliveryDraft(r,custs,its){const v={fulfil:'delivery'},segs={},n=s=>enqStr(s).toLowerCase();
+ const c=(custs||[]).find(c=>sameCust(c,{name:r.name,company:r.company}));
+ if(c){segs.custType='existing';v.custSel=c.id}
+ else{segs.custType='new';v.cName=enqStr(r.name);v.cCompany=enqStr(r.company);v.cPhone=enqStr(r.phone);v.cEmail=enqStr(r.email);v.cAddr=enqStr(r.companyAddr)||enqStr(r.siteAddr)}
+ const site=enqStr(r.siteAddr)||(c?enqStr(c.address):'')||enqStr(r.companyAddr);if(site)v.delAddr=site;
+ if(r.start){v.start=r.start;v.end=r.end&&r.end>=r.start?r.end:r.start}
+ const it=(its||[]).find(i=>n(i.name)&&n(i.name)===n(r.item));if(it){v.item=it.id;if(it.serial)v.serial=it.serial}
+ return{savedAt:new Date().toISOString(),fromEnquiry:r.id||'',data:{v,segs,photos:[],sigs:{}}}}
+// ---------- phone enquiries (end pure) ----------
 // ---------- navigation ----------
 // A simple back stack so ← returns to the screen you came from (e.g. Settings -> the form you left).
 let cur='home';const stack=[];let form=null;
@@ -272,12 +318,12 @@ app.addEventListener('input',()=>form&&form.touch());app.addEventListener('chang
 function draftBanner(d){const t=new Date(d.savedAt);return`<div class="card draft" id="draftBar"><b>Draft restored</b> <span class="hint">(saved ${pad2(t.getDate())}/${pad2(t.getMonth()+1)} ${pad2(t.getHours())}:${pad2(t.getMinutes())})</span><button type="button" class="btn sec" id="discardDraft">Discard draft</button></div>`}
 // ---------- home ----------
 async function home(){cur='home';form=null;setHeader('Powerwall Dolly Hire',false);const hires=await get('hires',[]);const act=hires.filter(h=>!h.collection).length;
- const dd=await get('draft-delivery'),dc=await get('draft-collection'),dl=await get('draft-leave-base');
- app.innerHTML=`<button class="big lb" id="goLb">Leave base${dl?'<div style="font-size:15px;font-weight:500;margin-top:6px">Draft in progress</div>':''}</button><button class="big del" id="goDel">Delivery${dd?'<div style="font-size:15px;font-weight:500;margin-top:6px">Draft in progress</div>':''}</button><button class="big col" id="goCol">Collection<div style="font-size:15px;font-weight:500;margin-top:6px">${act} active hire${act===1?'':'s'}${dc?' &middot; draft in progress':''}</div></button>
+ const dd=await get('draft-delivery'),dc=await get('draft-collection'),dl=await get('draft-leave-base'),de=await get('draft-enquiry'),ne=(await enqAll()).length;
+ app.innerHTML=`<button class="big lb" id="goLb">Leave base${dl?'<div style="font-size:15px;font-weight:500;margin-top:6px">Draft in progress</div>':''}</button><button class="big del" id="goDel">Delivery${dd?'<div style="font-size:15px;font-weight:500;margin-top:6px">Draft in progress</div>':''}</button><button class="big col" id="goCol">Collection<div style="font-size:15px;font-weight:500;margin-top:6px">${act} active hire${act===1?'':'s'}${dc?' &middot; draft in progress':''}</div></button><button class="big enq" id="goEnq">Phone enquiry<div style="font-size:15px;font-weight:500;margin-top:6px">${ne} saved${de?' &middot; draft in progress':''}</div></button>
  <div class="card pend" id="pendCard" hidden><span id="pendTxt"></span><button class="btn" id="pendRetry">Retry now</button></div>
  <div class="card pend" id="lbPendCard" hidden><span id="lbPendTxt"></span><button class="btn" id="lbPendRetry">Retry now</button></div>
  <p class="hint" style="text-align:center">${BIZ.email} &middot; ${BIZ.phone}</p>`;
- $('#goLb').onclick=()=>go('leaveBase');$('#goDel').onclick=()=>go('delivery');$('#goCol').onclick=()=>go('collection');
+ $('#goLb').onclick=()=>go('leaveBase');$('#goDel').onclick=()=>go('delivery');$('#goCol').onclick=()=>go('collection');$('#goEnq').onclick=()=>go('enquiry','new');
  $('#pendRetry').onclick=async()=>{$('#pendRetry').disabled=true;$('#pendTxt').textContent='Saving to Google Drive...';const r=await flushQueue(true);if(r.fail)toast(`${r.fail} PDF${r.fail===1?'':'s'} still not saved: ${r.lastError}`);else if(r.ok)toast('Saved to Google Drive');refreshPending()};
  $('#lbPendRetry').onclick=async()=>{$('#lbPendRetry').disabled=true;$('#lbPendTxt').textContent='Telling Dylan...';const r=await flushNotify();if(r.fail)toast(`Dylan still not told: ${r.lastError}`);else if(r.ok)toast('Dylan has been told');refreshNotifyPending()};
  refreshPending();refreshNotifyPending();scrollTo(0,0)}
@@ -569,6 +615,98 @@ async function makePdf(h,kind){const {jsPDF}=window.jspdf;const doc=new jsPDF({u
  const n=doc.getNumberOfPages();for(let i=1;i<=n;i++){doc.setPage(i);doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(120);doc.text(`${BIZ.name} - ${kind} form - page ${i} of ${n}`,W/2,292,{align:'center'})}
  const name=`${kind}_${(c.name||'Customer').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_|_$/g,'')}_${date||today()}.pdf`;return{blob:doc.output('blob'),name}}
 function dims(src){return new Promise(r=>{const i=new Image();i.onload=()=>r({w:i.width||1,h:i.height||1});i.onerror=()=>r({w:4,h:3});i.src=src})}
+// ---------- phone enquiries (screens) ----------
+// The 'enquiries' object store (keyPath id) is created by the DB version 2 upgrade. Drafts use the kv store:
+// draft-enquiry for a new enquiry, draft-enquiry-<id> for unsaved edits to a saved one.
+async function enqAll(){const db=await DB;return new Promise(r=>{const q=db.transaction('enquiries').objectStore('enquiries').getAll();q.onsuccess=()=>r(enqSort(q.result||[]));q.onerror=()=>r([])})}
+async function enqGet(id){const db=await DB;return new Promise(r=>{const q=db.transaction('enquiries').objectStore('enquiries').get(id);q.onsuccess=()=>r(q.result||null);q.onerror=()=>r(null)})}
+async function enqTx(fn){const db=await DB;return new Promise((r,j)=>{const t=db.transaction('enquiries','readwrite');fn(t.objectStore('enquiries'));t.oncomplete=r;t.onerror=()=>j(t.error)})}
+const enqPut=rec=>enqTx(s=>s.put(rec)),enqDel=id=>enqTx(s=>s.delete(id)),enqReplaceAll=list=>enqTx(s=>{s.clear();list.forEach(x=>x&&x.id&&s.put(x))});
+let enqEditId=null,enqCurId=null;
+const enqDraftKey=id=>id?'draft-enquiry-'+id:'draft-enquiry';
+const enqOpts=(list,id)=>`<datalist id="${id}">${list.map(x=>`<option value="${esc(x)}">`).join('')}</datalist>`;
+// form field id -> record property
+const ENQ_FIELDS={eCallDate:'callDate',eCallTime:'callTime',eName:'name',ePhone:'phone',eEmail:'email',eCompany:'company',eRole:'role',eCompanyAddr:'companyAddr',eSiteAddr:'siteAddr',
+ eStart:'start',eEnd:'end',eDelWin:'delWindow',eColWin:'colWindow',eItem:'item',eLiftQty:'liftQty',eLiftDetail:'liftDetail',eAccess:'access',eInstName:'installerName',eInstPhone:'installerPhone',
+ eHeard:'heard',eQuote:'quote',eQuoteNotes:'quoteNotes',eFollow:'followUp',eNotes:'notes'};
+const ENQ_SEGS={eLen:'length',eLift:'lift',eElec:'electrician',eStatus:'status'};
+function enqRead(){const r={};for(const[id,k]of Object.entries(ENQ_FIELDS))r[k]=($('#'+id).value||'').trim();for(const[n,k]of Object.entries(ENQ_SEGS))r[k]=segVal(n);r.flexible=$('#eFlex').checked;if(!r.status)r.status='new';return r}
+function enqFill(r){for(const[id,k]of Object.entries(ENQ_FIELDS)){const e=$('#'+id);if(e&&r[k]!==undefined&&r[k]!==null)e.value=r[k]}for(const[n,k]of Object.entries(ENQ_SEGS))if(r[k])setSeg(n,r[k]);$('#eFlex').checked=!!r.flexible}
+async function enquiry(arg){if(arg==='new')enqEditId=null;else if(arg)enqEditId=arg;const editId=enqEditId;form=null;
+ const rec=editId?await enqGet(editId):null;if(editId&&!rec){enqEditId=null;toast('That enquiry was deleted');return enquiry('new')}
+ setHeader(rec?'Edit enquiry':'Phone enquiry',true);
+ const key=enqDraftKey(editId),draft=await get(key),its=await items(),custs=await get('customers',[]),n=(await enqAll()).length;
+ const cos=[...new Set(custs.map(c=>enqStr(c.company)).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
+ const itemNames=its.map(i=>enqStr(i.name)).filter(Boolean);
+ app.innerHTML=`${draft?draftBanner(draft):''}${rec?'':`<button type="button" class="btn sec wide" id="enqListBtn">Saved enquiries (${n})</button>`}
+ <div class="card"><h2>Caller</h2><div class="two"><div><label for="eCallDate">Call date</label><input type="date" id="eCallDate" value="${today()}"></div><div><label for="eCallTime">Call time</label><input type="time" id="eCallTime" value="${nowTime()}"></div></div>
+ <label for="eName">Caller name</label><input id="eName" autocomplete="off" autocapitalize="words">
+ <label for="ePhone">Phone</label><input id="ePhone" type="tel" inputmode="tel" autocomplete="off">
+ <label for="eEmail">Email</label><input id="eEmail" type="email" inputmode="email" autocomplete="off" autocapitalize="off">
+ <label for="eCompany">Company</label><input id="eCompany" list="enqCos" autocomplete="off" autocapitalize="words">${enqOpts(cos,'enqCos')}
+ <label for="eRole">Role</label><input id="eRole" list="enqRoles" autocomplete="off" placeholder="e.g. Installer">${enqOpts(ENQ_ROLES,'enqRoles')}</div>
+ <div class="card"><h2>Addresses</h2><label for="eCompanyAddr">Company address</label><textarea id="eCompanyAddr" rows="2"></textarea>
+ <label for="eSiteAddr">Site address</label><textarea id="eSiteAddr" rows="2" placeholder="Street, town, postcode"></textarea></div>
+ <div class="card"><h2>Hire</h2><div class="two"><div><label for="eStart">Start</label><input type="date" id="eStart"></div><div><label for="eEnd">End</label><input type="date" id="eEnd"></div></div>
+ <label class="chk"><input type="checkbox" id="eFlex"> Dates flexible / not fixed yet</label>
+ <label>Same day or multi-day?</label>${seg('eLen',ENQ_LEN,'')}
+ <label for="eDelWin">Delivery time window</label><input id="eDelWin" list="enqWins" autocomplete="off" placeholder="e.g. 8am-10am">
+ <label for="eColWin">Collection time window</label><input id="eColWin" list="enqWins" autocomplete="off" placeholder="e.g. 4pm-6pm">${enqOpts(ENQ_WINDOWS,'enqWins')}
+ <label for="eItem">Item</label><select id="eItem"><option value="">-- not sure yet --</option>${itemNames.map(x=>`<option>${esc(x)}</option>`).join('')}</select></div>
+ <div class="card"><h2>The job</h2><label>What's being lifted?</label>${seg('eLift',ENQ_LIFT,'')}
+ <div class="two"><div><label for="eLiftQty">Quantity</label><input id="eLiftQty" type="number" inputmode="numeric" min="1" step="1" placeholder="1"></div><div><label for="eLiftDetail">Details</label><input id="eLiftDetail" autocomplete="off" placeholder="e.g. + expansion"></div></div>
+ <label for="eAccess">Access notes</label><textarea id="eAccess" rows="3" placeholder="Parking, steps, stairs, distance from the van"></textarea>
+ <label>Installer (if different from the caller)</label><div class="two"><div><input id="eInstName" autocomplete="off" placeholder="Name" aria-label="Installer name"></div><div><input id="eInstPhone" type="tel" inputmode="tel" autocomplete="off" placeholder="Phone" aria-label="Installer phone"></div></div>
+ <label for="eHeard">How did they hear about us?</label><input id="eHeard" list="enqHeard" autocomplete="off">${enqOpts(ENQ_HEARD,'enqHeard')}
+ <label>Wants Callum on site as electrician?</label>${seg('eElec',ENQ_YNM,'')}</div>
+ <div class="card"><h2>Quote &amp; follow-up</h2><label for="eQuote">Quote given (£)</label><input id="eQuote" inputmode="decimal" autocomplete="off" placeholder="e.g. 95">
+ <label for="eQuoteNotes">Quote notes</label><textarea id="eQuoteNotes" rows="2"></textarea>
+ <label for="eFollow">Follow up by</label><input type="date" id="eFollow">
+ <label>Status</label>${seg('eStatus',ENQ_STATUS,'new')}
+ <label for="eNotes">Notes</label><textarea id="eNotes" rows="4"></textarea></div>
+ <div id="errs" class="err"></div><div class="save"><button class="btn" id="saveBtn">Save enquiry</button></div>`;
+ if(rec)enqFill(rec);
+ const syncLen=()=>{const s=$('#eStart').value,e=$('#eEnd').value;if(s&&e){if(e<s)$('#eEnd').value=s;setSeg('eLen',$('#eEnd').value===s?'same':'multi')}};
+ $('#eStart').addEventListener('change',()=>{if(!$('#eEnd').value)$('#eEnd').value=$('#eStart').value;syncLen()});$('#eEnd').addEventListener('change',syncLen);
+ $('#eCompany').addEventListener('change',()=>{const v=enqStr($('#eCompany').value).toLowerCase();const c=v&&custs.find(c=>enqStr(c.company).toLowerCase()===v&&enqStr(c.address));if(c&&!$('#eCompanyAddr').value.trim()){$('#eCompanyAddr').value=c.address;form&&form.touch()}});
+ bindSegs();
+ if($('#enqListBtn'))$('#enqListBtn').onclick=()=>go('enquiries');
+ const F=startForm(key,{capture:()=>({editId:editId||''})});
+ if(draft){await applyForm(draft.data);F.restored=true;$('#discardDraft').onclick=async()=>{if(!confirm(rec?'Discard your unsaved changes to this enquiry?':'Discard this draft and start a blank enquiry?'))return;await F.discard();form=null;enquiry(rec?rec.id:'new')}}
+ $('#saveBtn').onclick=async()=>{const r=enqRead(),err=enqValidate(r);$('#errs').innerHTML=err.length?'Still needed: '+err.map(esc).join(', '):'';if(err.length){$('#errs').scrollIntoView({block:'center'});return}
+  const now=new Date().toISOString(),out={...(rec||{}),...r,id:rec?rec.id:uid(),createdAt:rec&&rec.createdAt||now,updatedAt:now};
+  $('#saveBtn').disabled=true;try{await enqPut(out)}catch(e){$('#saveBtn').disabled=false;$('#errs').textContent='Could not save: '+(e&&e.message||e)+'. Your draft is still kept.';return}
+  await F.discard();form=null;toast('Enquiry saved');cur='saved';go('enquiryView',out.id)};
+ scrollTo(0,0)}
+async function enquiries(){setHeader('Saved enquiries',true);form=null;const list=await enqAll(),t=today();let filter='all';
+ app.innerHTML=`<button type="button" class="btn wide" id="enqNew">+ New phone enquiry</button>
+ ${list.length?seg('enqFilter',[['all','All'],...ENQ_STATUS],'all'):''}<div id="enqList"></div>`;
+ const draw=()=>{const show=list.filter(r=>filter==='all'||(r.status||'new')===filter);
+  $('#enqList').innerHTML=show.length?show.map(r=>{const st=r.status||'new';return`<button type="button" class="enqrow" data-id="${esc(r.id)}"><b>${esc(enqTitle(r))}</b><span class="pill ${st}">${esc(enqLabel(ENQ_STATUS,st))}</span>
+  <small class="hint">${esc([r.callDate?fmt(r.callDate)+(r.callTime?' '+r.callTime:''):'',r.phone,enqDates(r)?'Hire '+enqDates(r):''].filter(Boolean).join(' · '))}</small>${r.followUp?`<small class="${enqDue(r,t)?'due':'hint'}">Follow up by ${esc(fmt(r.followUp))}</small>`:''}</button>`}).join(''):`<p class="hint" style="text-align:center">${list.length?'No enquiries with this status.':'No saved enquiries yet.'}</p>`;
+  app.querySelectorAll('.enqrow').forEach(b=>b.onclick=()=>go('enquiryView',b.dataset.id))};
+ bindSegs((n,v)=>{if(n==='enqFilter'){filter=v;draw()}});$('#enqNew').onclick=()=>go('enquiry','new');draw();scrollTo(0,0)}
+async function shareText(title,text){if(navigator.share){try{await navigator.share({title,text});return'shared'}catch(e){if(e&&e.name==='AbortError')return'cancelled'}}
+ try{await navigator.clipboard.writeText(text);return'copied'}catch(_){}
+ const ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}ta.remove();return ok?'copied':'failed'}
+async function enquiryView(id){if(id)enqCurId=id;form=null;setHeader('Enquiry',true);const r=await enqGet(enqCurId);
+ if(!r){app.innerHTML='<p class="hint" style="text-align:center">This enquiry has been deleted.</p>';return}
+ const pend=await get(enqDraftKey(r.id)),tel=enqTel(r.phone);
+ app.innerHTML=`${pend?`<div class="card draft"><b>Unsaved changes</b><button type="button" class="btn sec" id="enqResume">Keep editing</button></div>`:''}
+ <div class="card"><h2>${esc(enqTitle(r))}</h2><label>Status</label>${seg('vStatus',ENQ_STATUS,r.status||'new')}
+ <div class="enqact">${tel?`<a class="btn" id="enqCall" href="tel:${esc(tel)}">Call ${esc(r.phone)}</a>`:''}${enqStr(r.email)?`<a class="btn sec" href="mailto:${esc(enqStr(r.email))}">Email</a>`:''}</div>
+ <div class="enqsum" id="enqSum"></div></div>
+ <div class="enqact"><button type="button" class="btn" id="enqEdit">Edit</button><button type="button" class="btn sec" id="enqShare">Share / copy</button>
+ <button type="button" class="btn sec" id="enqStartDel">Start delivery from this enquiry</button><button type="button" class="btn danger" id="enqRemove">Delete enquiry</button></div>`;
+ const sum=()=>{$('#enqSum').textContent=enqSummaryText(r)};sum();
+ bindSegs(async(n,v)=>{if(n!=='vStatus')return;r.status=v;r.updatedAt=new Date().toISOString();await enqPut(r);sum();toast('Status: '+enqLabel(ENQ_STATUS,v))});
+ if($('#enqResume'))$('#enqResume').onclick=()=>go('enquiry',r.id);
+ $('#enqEdit').onclick=()=>go('enquiry',r.id);
+ $('#enqShare').onclick=async()=>{const res=await shareText('Phone enquiry: '+enqTitle(r),enqSummaryText(r));if(res==='copied')toast('Copied - paste it anywhere');else if(res==='failed')toast('Could not copy on this device')};
+ $("#enqStartDel").onclick=async()=>{if(await get('draft-delivery')&&!confirm('There is already a Delivery draft. Replace it with this enquiry?'))return;
+  await put('draft-delivery',enqDeliveryDraft(r,await get('customers',[]),await items()));go('delivery')};
+ $('#enqRemove').onclick=async()=>{if(!confirm(`Delete the enquiry from ${enqTitle(r)}? This can't be undone.`))return;await enqDel(r.id);await del(enqDraftKey(r.id));toast('Enquiry deleted');back(false)};
+ scrollTo(0,0)}
 // ---------- settings ----------
 async function settings(){setHeader('Settings',true);form=null;let its=await items();const custs=await get('customers',[]);const hires=await get('hires',[]);let drivers=await get('drivers',[]);const lastBk=await get('lastBackup',null);const upQ=await get('uploadQueue',[]);const lbs=await get('leaveBase',[]);const nQ=await get('notifyQueue',[]);const syncedAt=await get('customersSyncedAt',null);
  const list=[...hires].sort((a,b)=>(b.start||'').localeCompare(a.start||'')||(b.createdAt||'').localeCompare(a.createdAt||''));
@@ -579,7 +717,7 @@ async function settings(){setHeader('Settings',true);form=null;let its=await ite
  <div class="card"><h2>Leave-base checks (${lbs.length})</h2>${lbs.slice(0,5).map(r=>`<div class="row"><span>${esc(r.customer&&r.customer.name)}${r.customer&&r.customer.company?' - '+esc(r.customer.company):''}<br><small class="hint">${fmt(r.date)} ${esc(r.time)} &middot; ${esc(r.driver)} &middot; ${r.notifiedAt?'Dylan told':'<b>Dylan not told yet</b>'}</small></span></div>`).join('')||'<p class="hint">None yet</p>'}${lbs.length>5?`<p class="hint">Showing the latest 5. All ${lbs.length} are in the backup.</p>`:''}</div>
  <div class="card"><h2>Saved customers (${custs.length})</h2><p class="hint" id="custSyncLine">${esc(syncedAtLabel(syncedAt))}</p><p><button type="button" class="btn sec" id="custSync">Sync customers now</button></p>${custs.map(c=>`<div class="row"><span>${esc(c.name)}${c.company?' - '+esc(c.company):''}${c.booking&&c.booking.start?`<br><small class="hint">${esc(customerOptionLabel(c).split(' — ')[1]||fmt(c.booking.start))}</small>`:''}</span><button class="btn sec" data-dc="${c.id}">Delete</button></div>`).join('')||'<p class="hint">None yet</p>'}</div>
  <div class="card"><h2>Data</h2><p class="hint">${hires.length} hire records stored on this device only (${hires.filter(h=>!h.collection).length} active). Back up regularly.</p><p class="hint">Last backup: ${lastBk?fmt(lastBk):'never'}</p><div class="hint" id="upInfo"><p>PDFs waiting to save to Google Drive: ${upQ.length}${upQ.length?` <button class="btn sec" id="upRetry">Retry now</button>`:''}</p>${upQ.length?queueListHTML(upQ):''}</div>${nQ.length?`<p class="hint">Leave-base messages waiting for Dylan: ${nQ.length} <button class="btn sec" id="nRetry">Retry now</button></p>`:''}
- <button class="btn sec wide" id="exp">Export backup</button><label>Restore backup</label><input type="file" id="imp" accept="application/json"></div>`;
+ <button class="btn sec wide" id="exp">Export backup</button><label>Restore backup</label><input type="file" id="imp" accept="application/json"></div><p class="hint" style="text-align:center" id="appVer">App version ${APP_VERSION}</p>`;
  const draw=()=>{$('#itemList').innerHTML=its.map((i,k)=>`<div class="item"><input value="${esc(i.name)}" data-k="${k}" placeholder="Item name"><input value="${esc(i.serial||'')}" data-s="${k}" placeholder="Serial no." style="flex:0 0 32%"><button class="btn sec" data-rm="${k}">&times;</button></div>`).join('');
   app.querySelectorAll('[data-k]').forEach(e=>e.oninput=()=>its[e.dataset.k].name=e.value);app.querySelectorAll('[data-s]').forEach(e=>e.oninput=()=>its[e.dataset.s].serial=e.value.trim());app.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>{its.splice(+b.dataset.rm,1);draw()})};draw();
  $('#addItem').onclick=()=>{its.push({id:uid(),name:''});draw()};$('#saveItems').onclick=async()=>{its=its.filter(i=>i.name.trim());await put('items',its);toast('Items saved');draw()};
@@ -596,11 +734,11 @@ async function settings(){setHeader('Settings',true);form=null;let its=await ite
  if($('#custSync'))$('#custSync').onclick=async()=>{const btn=$('#custSync');btn.disabled=true;$('#custSyncLine').textContent='Syncing customers...';
   try{const r=await syncCustomers({silent:false});if(r.ok)toast(`Customers synced (${r.count} from sheet)`);else if(r.error!=='pin'&&r.error!=='locked'&&!r.skipped)toast('Could not sync customers')}catch(e){toast('Could not sync: '+(e&&e.message||e))}
   if(cur==='settings')settings()};
- $('#exp').onclick=async()=>{const data={customers:await get('customers',[]),items:await get('items',[]),hires:await get('hires',[]),drivers:await get('drivers',[]),leaveBase:await get('leaveBase',[])};const name=`pdh-backup-${today()}.json`,blob=new Blob([JSON.stringify(data)],{type:'application/json'}),file=new File([blob],name,{type:'application/json'});let ok=true;if(canShareFile(file)){try{await navigator.share({files:[file],title:name})}catch(e){if(e&&e.name==='AbortError')ok=false;else download(blob,name)}}else download(blob,name);if(ok){await put('lastBackup',today());settings()}};
+ $('#exp').onclick=async()=>{const data={customers:await get('customers',[]),items:await get('items',[]),hires:await get('hires',[]),drivers:await get('drivers',[]),leaveBase:await get('leaveBase',[]),enquiries:await enqAll()};const name=`pdh-backup-${today()}.json`,blob=new Blob([JSON.stringify(data)],{type:'application/json'}),file=new File([blob],name,{type:'application/json'});let ok=true;if(canShareFile(file)){try{await navigator.share({files:[file],title:name})}catch(e){if(e&&e.name==='AbortError')ok=false;else download(blob,name)}}else download(blob,name);if(ok){await put('lastBackup',today());settings()}};
  if($('#nRetry'))$('#nRetry').onclick=async()=>{const r=await flushNotify();toast(r.fail?`Dylan still not told: ${r.lastError}`:'Dylan has been told');if(cur==='settings')settings()};
  if($('#upRetry'))$('#upRetry').onclick=async()=>{const r=await flushQueue();toast(r.fail?`${r.fail} still waiting: ${r.lastError}`:'Saved to Google Drive');if(cur==='settings')settings()};
- $('#imp').onchange=async e=>{const f=e.target.files[0];if(!f||!confirm('Replace all data on this device with this backup?'))return;const d=JSON.parse(await f.text());for(const k of['customers','items','hires','drivers','leaveBase'])if(Array.isArray(d[k]))await put(k,d[k]);toast('Backup restored');settings()}}
-const VIEWS={home,leaveBase,delivery,collection,settings};
+ $('#imp').onchange=async e=>{const f=e.target.files[0];if(!f||!confirm('Replace all data on this device with this backup?'))return;const d=JSON.parse(await f.text());for(const k of['customers','items','hires','drivers','leaveBase'])if(Array.isArray(d[k]))await put(k,d[k]);if(Array.isArray(d.enquiries))await enqReplaceAll(d.enquiries);toast('Backup restored');settings()}}
+const VIEWS={home,leaveBase,delivery,collection,settings,enquiry,enquiries,enquiryView};
 if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
 history.replaceState({v:'home'},'');home();
 // Retry queued Drive uploads and leave-base messages to Dylan, and sync customers, on open, when signal returns, and when the app comes back to the foreground. Sync never blocks the UI.

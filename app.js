@@ -12,6 +12,7 @@ const UPLOAD_TIMEOUT=120000;
 // ---------- storage (IndexedDB key-value) ----------
 // Existing keys (unchanged): customers, items, hires, drivers. Also: lastDriver, draft-delivery, draft-collection, lastBackup,
 // uploadQueue (PDFs not yet confirmed saved in Drive) and uploadLog (last 30 confirmed Drive saves).
+// v18: Delivery form Customer ID section, shown only when Fulfilment is Self-collection. Photos (front and back), optional ID type and note, saved on the hire, included in drafts, backup and the delivery PDF. Optional to save. Older hires without the fields still load.
 // v17: Delivery form Tracking fitted? Yes/No. Yes reveals tracker photos (zip-tie serials visible) and a serial-numbers box, saved on the hire, included in drafts, backup and the delivery PDF. Collection shows the recorded serials so the driver can check the ties. Older hires without the field still load.
 // v16: Phone enquiry screens (enquiries store, DB version 2), saved enquiries list, share/copy, start a Delivery from an enquiry. App version shown in Settings.
 // v15: enqueue before any share/download; no auto-download on save; 120s upload timeout; pending list shows filename and lastError.
@@ -199,7 +200,7 @@ function lbBody(rec,token){const c=rec.customer||{};return{token,id:rec.id,kind:
 // ---------- leave base (end pure) ----------
 // ---------- phone enquiries (pure: no DOM, tested by /workspace/hire-tests/enquiry.test.js) ----------
 // v16: enquiries taken on the phone. Stored only on this device in the IndexedDB 'enquiries' store (DB version 2). No network calls.
-const APP_VERSION='v17';
+const APP_VERSION='v18';
 const ENQ_STATUS=[['new','New'],['quoted','Quoted'],['booked','Booked'],['lost','Lost']];
 const ENQ_LEN=[['same','Same day'],['multi','Multi-day'],['unsure','Not sure']];
 const ENQ_YNM=[['yes','Yes'],['no','No'],['maybe','Maybe']];
@@ -267,6 +268,11 @@ function trackingHTML(){return `<div class="card" id="trackCard"><h2>Tracking</h
 function syncTracking(){const el=$('#trackDetails');if(el)el.hidden=segVal('tracking')!=='yes'}
 function readTracking(){const fitted=segVal('tracking');return fitted==='yes'?{tracking:'yes',trackingSerials:(($('#trackSerials')||{}).value||'').trim(),trackingPhotos:[...trackPhotos]}:{tracking:fitted||'',trackingSerials:'',trackingPhotos:[]}}
 function trackingCheckHTML(d){if(!d||d.tracking!=='yes')return '';const s=String(d.trackingSerials||'').trim();return `<div class="card" id="trackCheck"><h2>Tracking</h2><p>A tracker was fitted at delivery.</p>${s?`<label>Zip-tie serial numbers</label><input value="${esc(s)}" readonly>`:'<p class="hint">No zip-tie serial numbers were recorded.</p>'}<p class="hint">Check the zip ties are still intact.</p></div>`}
+const ID_TYPES={licence:'Driving licence',passport:'Passport',other:'Other'};
+function idTypeLabel(v){return ID_TYPES[v]||(v?String(v):'Not recorded')}
+function idPhotoHTML(){return `<div class="card" id="idCard" hidden><h2>Customer ID</h2><p class="hint">Take a photo of their ID. Front and back if it has two sides.</p><label>ID type</label>${seg('idType',[['licence','Driving licence'],['passport','Passport'],['other','Other']],'')}<label>ID photos</label><input type="file" id="idPhotoIn" accept="image/*" capture="environment" multiple><div class="photos" id="idPhotos"></div><label for="idNote">ID notes</label><textarea id="idNote" placeholder="Optional, e.g. licence number or expiry"></textarea></div>`}
+function syncIdPhoto(){const el=$('#idCard');if(el)el.hidden=(($('#fulfil')||{}).value!=='self')}
+function readIdPhoto(){const self=(($('#fulfil')||{}).value==='self');return self?{idType:segVal('idType')||'',idNote:(($('#idNote')||{}).value||'').trim(),idPhotos:[...idPhotos]}:{idType:'',idNote:'',idPhotos:[]}}
 function sigHTML(){return `<div class="card"><h2>Customer signature</h2><label>Customer printed name</label><input id="custSigName"><canvas class="sig" id="custSig"></canvas><button type="button" class="btn sec" data-clear="custSig">Clear</button></div>
 <div class="card"><h2>Driver signature</h2><label>Driver printed name</label><input id="drvSigName"><canvas class="sig" id="drvSig"></canvas><button type="button" class="btn sec" data-clear="drvSig">Clear</button></div>`}
 async function driverHTML(dateLabel,dateHTML,timeLabel){const d=await get('drivers',[]);const last=await get('lastDriver',d[0]||'');
@@ -277,11 +283,13 @@ function driverName(){const v=$('#driver').value;return v==='__new'?$('#driverNe
 // Leave base has no signature pads, so #drvSigName may not exist.
 function bindDriver(){const sn=$('#drvSigName');const s=()=>{$('#driverNewWrap').hidden=$('#driver').value!=='__new';const n=driverName();if(sn&&n&&!sn.dataset.edited)sn.value=n};
  $('#driver').addEventListener('change',s);$('#driverNew').addEventListener('input',s);if(sn)sn.addEventListener('input',()=>sn.dataset.edited=1);s()}
-let photos=[],trackPhotos=[];
+let photos=[],trackPhotos=[],idPhotos=[];
 function bindPhotos(){photos=[];const inp=$('#photoIn');if(!inp)return;inp.onchange=async e=>{for(const f of e.target.files)photos.push(await shrink(f));e.target.value='';drawPhotos();form&&form.touch()}}
 function drawPhotos(){const el=$('#photos');if(!el)return;el.innerHTML=photos.map((p,i)=>`<div><img src="${p}"><button type="button" data-del="${i}">&times;</button></div>`).join('');el.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{photos.splice(+b.dataset.del,1);drawPhotos();form&&form.touch()})}
 function bindTrackPhotos(){trackPhotos=[];const inp=$('#trackPhotoIn');if(!inp)return;inp.onchange=async e=>{for(const f of e.target.files)trackPhotos.push(await shrink(f));e.target.value='';drawTrackPhotos();form&&form.touch()}}
 function drawTrackPhotos(){const el=$('#trackPhotos');if(!el)return;el.innerHTML=trackPhotos.map((p,i)=>`<div><img src="${p}"><button type="button" data-del="${i}">&times;</button></div>`).join('');el.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{trackPhotos.splice(+b.dataset.del,1);drawTrackPhotos();form&&form.touch()})}
+function bindIdPhotos(){idPhotos=[];const inp=$('#idPhotoIn');if(!inp)return;inp.onchange=async e=>{for(const f of e.target.files)idPhotos.push(await shrink(f));e.target.value='';drawIdPhotos();form&&form.touch()}}
+function drawIdPhotos(){const el=$('#idPhotos');if(!el)return;el.innerHTML=idPhotos.map((p,i)=>`<div><img src="${p}"><button type="button" data-del="${i}">&times;</button></div>`).join('');el.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{idPhotos.splice(+b.dataset.del,1);drawIdPhotos();form&&form.touch()})}
 function shrink(file){return new Promise(res=>{const img=new Image();img.onload=()=>{const m=1200,s=Math.min(1,m/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=img.width*s;c.height=img.height*s;c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(img.src);res(c.toDataURL('image/jpeg',0.7))};img.src=URL.createObjectURL(file)})}
 // Each signature pad has its own canvas, context and state object; pads are rebuilt every time a form is drawn.
 let pads={};
@@ -303,7 +311,7 @@ function readSigs(err){if(!pads.custSig.drawn)err.push('Customer signature');if(
 async function rememberDriver(n){if(!n)return;const d=await get('drivers',[]);if(!d.includes(n)){d.push(n);await put('drivers',d)}await put('lastDriver',n)}
 async function saveSerial(itemId,serial){const its=await items();const it=its.find(i=>i.id===itemId);if(it&&(it.serial||'')!==serial){it.serial=serial;await put('items',its)}}
 // ---------- drafts (autosave of an in-progress form) ----------
-function captureForm(){const f={v:{},segs:{},photos:[...photos],trackPhotos:[...trackPhotos],sigs:{}};
+function captureForm(){const f={v:{},segs:{},photos:[...photos],trackPhotos:[...trackPhotos],idPhotos:[...idPhotos],sigs:{}};
  app.querySelectorAll('input[id],select[id],textarea[id]').forEach(e=>{if(e.type==='file'||e.readOnly)return;f.v[e.id]=e.type==='checkbox'?e.checked:e.value});
  app.querySelectorAll('[data-seg]').forEach(s=>f.segs[s.dataset.seg]=segVal(s.dataset.seg));
  for(const k in pads)if(pads[k].drawn)f.sigs[k]=pads[k].data();
@@ -312,6 +320,7 @@ async function applyForm(f,skip=[]){for(const[id,v]of Object.entries(f.v||{})){i
  for(const[n,v]of Object.entries(f.segs||{}))if(v)setSeg(n,v);
  photos=[...(f.photos||[])];if($('#photos'))drawPhotos();
  trackPhotos=[...(f.trackPhotos||[])];if($('#trackPhotos'))drawTrackPhotos();
+ idPhotos=[...(f.idPhotos||[])];if($('#idPhotos'))drawIdPhotos();
  if(f.drvEdited&&$('#drvSigName'))$('#drvSigName').dataset.edited=1;
  for(const[k,src]of Object.entries(f.sigs||{}))if(pads[k])await pads[k].load(src)}
 function startForm(key,extra){let timer=null;const F={key,dirty:false,restored:false,extra:extra||{},
@@ -354,15 +363,15 @@ async function delivery(){setHeader('Delivery',true);form=null;const custs=await
  <div class="quick"><button type="button" class="btn sec" data-quick="1">End +1 day</button><button type="button" class="btn sec" data-quick="7">End +1 week</button></div>
  <label>Hire length</label><input id="hireLen" readonly></div>
  ${await driverHTML('','<label>Delivery date</label><input id="delDate" readonly><p class="hint">The delivery date is the hire start date.</p>','Delivery time')}
- ${trackingHTML()}${conditionHTML(null)}${sigHTML()}<div id="errs" class="err"></div><div class="save"><button class="btn" id="saveBtn">Save &amp; download PDF</button></div>`;
+ ${idPhotoHTML()}${trackingHTML()}${conditionHTML(null)}${sigHTML()}<div id="errs" class="err"></div><div class="save"><button class="btn" id="saveBtn">Save &amp; download PDF</button></div>`;
  const showCust=t=>{$('#custExisting').hidden=t!=='existing';$('#custNew').hidden=t!=='new'};
  const showPay=v=>{$('#payYes').hidden=v!=='yes';$('#payNo').hidden=v!=='no'};
  const len=()=>{const s=$('#start').value,e=$('#end').value;$('#delDate').value=fmt(s);$('#hireLen').value=s&&e?(e<s?'End date is before start date':hireLabel({start:s,end:e})):''};
- const sync=()=>{showCust(segVal('custType'));showPay(segVal('prepaid'));$('#addrWrap').hidden=$('#fulfil').value!=='delivery';len();syncNotes();syncTracking()};
+ const sync=()=>{showCust(segVal('custType'));showPay(segVal('prepaid'));$('#addrWrap').hidden=$('#fulfil').value!=='delivery';len();syncNotes();syncTracking();syncIdPhoto()};
  bindSegs((n,v)=>{if(n==='custType'){showCust(v);const sum=$('#bookSum');if(sum){if(v!=='existing')sum.hidden=true;else{const c=custs.find(c=>c.id===(($('#custSel')||{}).value||''));const t=bookingSummaryText(c);sum.hidden=!t;sum.textContent=t}}}if(n==='prepaid')showPay(v);if(n==='tracking')syncTracking();syncNotes()});
  app.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{if(!$('#start').value)return;$('#end').value=addDays($('#start').value,+b.dataset.quick);len();form.touch()});
  $('#start').onchange=()=>{if($('#end').value&&$('#end').value<$('#start').value)$('#end').value=$('#start').value;len()};$('#end').onchange=len;
- $('#fulfil').onchange=()=>$('#addrWrap').hidden=$('#fulfil').value!=='delivery';
+ $('#fulfil').onchange=()=>{$('#addrWrap').hidden=$('#fulfil').value!=='delivery';syncIdPhoto()};
  const formDefaults={start:$('#start').value,end:$('#end').value,time:$('#time').value};
  const applyCustPrefill=c=>{const sum=$('#bookSum');if(sum){const t=bookingSummaryText(c);sum.hidden=!t;sum.textContent=t}
   if(!c)return;const cur={delAddr:$('#delAddr').value,start:$('#start').value,end:$('#end').value,time:$('#time').value,prepaid:segVal('prepaid'),invoice:$('#invoice').value,payMethod:$('#payMethod').value,itemId:$('#item').value};
@@ -373,7 +382,7 @@ async function delivery(){setHeader('Delivery',true);form=null;const custs=await
  $('#custSel').onchange=()=>{const c=custs.find(c=>c.id===$('#custSel').value);applyCustPrefill(c||null)};
  $('#cAddr').oninput=()=>{$('#delAddr').value=$('#cAddr').value};
  $('#item').onchange=()=>{const it=its.find(i=>i.id===$('#item').value);$('#serial').value=it&&it.serial||''};
- bindPhotos();bindTrackPhotos();bindSigs();bindDriver();
+ bindPhotos();bindTrackPhotos();bindIdPhotos();bindSigs();bindDriver();
  const F=startForm('draft-delivery');
  if(draft){await applyForm(draft.data);F.restored=true;$('#driver').dispatchEvent(new Event('change'));const c=custs.find(c=>c.id===$('#custSel').value);const sum=$('#bookSum');if(sum){const t=bookingSummaryText(c);sum.hidden=!t;sum.textContent=t}}
  sync();
@@ -390,7 +399,7 @@ async function delivery(){setHeader('Delivery',true);form=null;const custs=await
   $('#errs').textContent='';const serial=$('#serial').value.trim();const days=hireDays($('#start').value,$('#end').value);
   const rec={id:uid(),createdAt:new Date().toISOString(),customer:cust,payment:{prepaid:pre==='yes',invoice:$('#invoice').value.trim(),method:pre==='no'?$('#payMethod').value:'',confirmed:pre==='no'&&$('#payConf').checked},
    item:{id:item.id,name:item.name,serial},fulfilment:$('#fulfil').value,address:$('#fulfil').value==='delivery'?$('#delAddr').value.trim():'',hireType:hireTypeOf(days),days,start:$('#start').value,end:$('#end').value,po:(cust.booking&&cust.booking.po)||'',
-   delivery:{date:$('#start').value,time:$('#time').value,savedAt:new Date().toISOString(),driver:drv,...readCond(null),...readTracking(),...sig},collection:null};
+   delivery:{date:$('#start').value,time:$('#time').value,savedAt:new Date().toISOString(),driver:drv,...readCond(null),...readTracking(),...readIdPhoto(),...sig},collection:null};
   if(ct==='new'){custs.push(cust);await put('customers',custs)}
   const hires=await get('hires',[]);hires.push(rec);await put('hires',hires);await rememberDriver(drv);await saveSerial(item.id,serial);
   await F.discard();form=null;await done(await makePdf(rec,'Delivery'),'Delivery',rec)}}
@@ -602,6 +611,7 @@ async function makePdf(h,kind){const {jsPDF}=window.jspdf;const doc=new jsPDF({u
  if(h.po)cust.push(['PO no.',h.po]);
  twoCols('Customer',cust,'Hire',hire);
  if(isDel){const d=h.delivery||{};const fitted=d.tracking==='yes'?'Yes':d.tracking==='no'?'No':'Not recorded';sect('Tracking');field('Tracking fitted',fitted);if(d.tracking==='yes'){field('Zip-tie serial numbers',(d.trackingSerials||'').trim()||'None recorded');await addPhotoBox('Tracker photos',d.trackingPhotos||[],`track-${kind}`)}}else{const d=h.delivery||{};if(d.tracking==='yes')field('Tracking at delivery','Yes'+((d.trackingSerials||'').trim()?'; zip-tie serials: '+d.trackingSerials.trim():''));else if(d.tracking==='no')field('Tracking at delivery','No')}
+ if(h.fulfilment==='self'){const d=h.delivery||{};if(isDel){sect('Customer ID');field('ID type',idTypeLabel(d.idType));field('ID notes',(d.idNote||'').trim()||'None');if(d.idPhotos&&d.idPhotos.length)await addPhotoBox('ID photos',d.idPhotos,`id-${kind}`);else field('ID photos','None')}else{const bits=[];if(d.idType)bits.push(idTypeLabel(d.idType));if((d.idNote||'').trim())bits.push(d.idNote.trim());const n=(d.idPhotos||[]).length;if(n)bits.push(n+' photo'+(n===1?'':'s'));field('Customer ID at self-collection',bits.length?bits.join('; '):'Not recorded')}}
  sect('Condition checklist (hire terms cl. 9.2)');doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(90);doc.text('Item',M+2,y);doc.text('Standard charge',M+100,y);doc.text('Status',M+135,y);doc.setTextColor(0);y+=5;
  (r.checks||[]).forEach(k=>{need(6);doc.setFont('helvetica','normal');doc.setFontSize(9.5);doc.text(k.name,M+2,y);doc.text(k.charge||'',M+100,y);
   let st,col;if(k.pre){if(k.change==='worse'){st='WORSENED (charged)';col=[192,57,43]}else{st='PRE-EXISTING - unchanged';col=[110,110,110]}}
